@@ -5,3 +5,4 @@ probe/.build/
 *.log
 *.tmp
 *.dylib
+config.json

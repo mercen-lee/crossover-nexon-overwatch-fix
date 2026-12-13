@@ -25,6 +25,7 @@ CROSS_SHA1 = "A99D5B79E9F1CDA59CDAB6373169D5353F5874C6"
 SELF_G4_SHA1 = "DDFB16CD4931C973A2037D3FC83A4D7D775D05E4"
 PIN_SHA1 = "0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43"
 PACKAGE = Path(__file__).resolve().parent
+DEFAULT_CONFIG = PACKAGE / "config.json"
 DEFAULT_BOTTLES = Path.home() / "Library/Application Support/CrossOver/Bottles"
 ENGINE_FILES = (
     "bin/wineloader",
@@ -71,6 +72,32 @@ def reject_unsupported_path(path: Path) -> None:
         raise PatchError(f"이 경로에는 지원하지 않는 문자가 있습니다: {path}")
 
 
+def load_config(path: Path) -> dict[str, str]:
+    """Load optional per-user paths without requiring a config file."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise PatchError(f"설정 파일 JSON을 읽을 수 없습니다: {path} ({error})") from error
+    if not isinstance(data, dict):
+        raise PatchError(f"설정 파일은 JSON 객체여야 합니다: {path}")
+    unknown = set(data) - {"app", "bottle_dir"}
+    if unknown:
+        raise PatchError(f"알 수 없는 설정 항목: {', '.join(sorted(unknown))}")
+    result = {}
+    for key, value in data.items():
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            raise PatchError(f"설정 항목 {key}는 경로 문자열이어야 합니다")
+        configured = Path(value).expanduser()
+        if not configured.is_absolute():
+            configured = path.parent / configured
+        result[key] = str(configured)
+    return result
+
+
 def find_app(given: str | None) -> Path:
     candidates = [Path(given)] if given else [Path("/Applications/CrossOver.app"),
                                              Path.home() / "Applications/CrossOver.app"]
@@ -78,9 +105,14 @@ def find_app(given: str | None) -> Path:
         app = path.expanduser().resolve()
         info = app / "Contents/Info.plist"
         if not info.is_file():
+            if given:
+                raise PatchError(f"지정한 경로에 CrossOver.app이 없습니다 (Info.plist 없음): {app}")
             continue
         data = plistlib.loads(info.read_bytes())
         if data.get("CFBundleIdentifier") != "com.codeweavers.CrossOver":
+            if given:
+                raise PatchError(f"지정한 앱이 CrossOver가 아닙니다 "
+                                 f"(번들 ID: {data.get('CFBundleIdentifier')}): {app}")
             continue
         root = app / "Contents/SharedSupport/CrossOver"
         if not (root / "bin/wine").is_file() or not (root / "bin/wineserver").is_file():
@@ -90,7 +122,7 @@ def find_app(given: str | None) -> Path:
                 raise PatchError(f"CrossOver 실행 파일 없음: {relative}")
         reject_unsupported_path(root)
         return root
-    raise PatchError("/Applications 또는 ~/Applications에서 CrossOver.app을 찾지 못했습니다")
+    raise PatchError("CrossOver.app을 찾지 못했습니다. config.json의 app 항목 또는 --app으로 경로를 지정하세요")
 
 
 def find_bottle(given: str | None, *, require_game: bool = True) -> Path:
@@ -102,7 +134,7 @@ def find_bottle(given: str | None, *, require_game: bool = True) -> Path:
                    ((path / "drive_c/Program Files (x86)/Overwatch/_retail_/Overwatch.exe").is_file()
                     if require_game else (path / "overwatch-cert-fix/fix-manifest.json").is_file())]
         if len(matches) != 1:
-            raise PatchError(f"오버워치 보틀 {len(matches)}개 발견. --bottle-dir로 대상 보틀을 지정하세요")
+            raise PatchError(f"오버워치 보틀 {len(matches)}개 발견. config.json의 bottle_dir 항목 또는 --bottle-dir로 지정하세요")
         bottle = matches[0].resolve()
     if bottle.parent != DEFAULT_BOTTLES.resolve():
         raise PatchError("기본 CrossOver Bottles 폴더의 보틀만 지원합니다")
@@ -754,19 +786,26 @@ def check(runtime: Path, bottle: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", help="CrossOver.app 경로")
-    parser.add_argument("--bottle-dir", help="대상 보틀 경로")
+    parser.add_argument("--config", help="경로 설정 JSON (기본값: 저장소의 config.json)")
+    parser.add_argument("--app", help="CrossOver.app 경로 (설정 파일 값보다 우선)")
+    parser.add_argument("--bottle-dir", help="대상 보틀 경로 (설정 파일 값보다 우선)")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--check", action="store_true", help="읽기 전용 사전 점검")
     operation.add_argument("--uninstall", action="store_true", help="패치가 추가한 항목 되돌리기")
     args = parser.parse_args()
-    bottle = find_bottle(args.bottle_dir, require_game=not args.uninstall)
+    config_path = Path(args.config).expanduser().resolve() if args.config else DEFAULT_CONFIG
+    if args.config and not config_path.is_file():
+        raise PatchError(f"설정 파일을 찾지 못했습니다: {config_path}")
+    settings = load_config(config_path)
+    app_path = args.app or settings.get("app")
+    bottle_path = args.bottle_dir or settings.get("bottle_dir")
+    bottle = find_bottle(bottle_path, require_game=not args.uninstall)
     if args.uninstall:
         runtime = bottle / "overwatch-cert-fix/runtime"
         if not (runtime / "bin/wine").is_file() or not (runtime / "bin/wineserver").is_file():
             raise PatchError("패치 런타임이 없어 자동 제거할 수 없습니다")
     else:
-        runtime = find_app(args.app)
+        runtime = find_app(app_path)
     if args.check:
         check(runtime, bottle)
     elif args.uninstall:
