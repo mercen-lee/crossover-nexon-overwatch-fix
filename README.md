@@ -36,7 +36,22 @@ macOS에서 CrossOver가 인증서를 가져오는 순서 때문에, 같은 Digi
 
 폴더 구성: `install.sh`는 설치, `uninstall.sh`는 원상복구, `installer.py`는 실제 설치 코드입니다. `native/`와 `probe/`에는 소스와 진단 도구가 있고 `certs/`에는 지문을 고정해 검증하는 공개 인증서가 들어 있습니다. `.gitignore`는 빌드 산출물과 임시 로그를 제외합니다. `.sh`는 macOS의 zsh에서 실행됩니다. Finder에서 더블클릭하면 실행 대신 편집기로 열릴 수 있으므로 Terminal에서 실행하세요.
 
-설치 프로그램은 CrossOver 앱과 오버워치 보틀을 자동으로 찾습니다. 여러 CrossOver 앱 또는 오버워치 보틀을 쓰는 경우에는 아래의 고급 실행 방법으로 경로를 지정할 수 있습니다.
+설치 프로그램은 기본 설치 위치에서 CrossOver 앱과 오버워치 보틀을 자동으로 찾습니다. CrossOver 앱이 다른 위치에 있거나 오버워치 보틀이 여러 개라면 경로를 매번 명령행에 입력하는 대신 로컬 설정 파일에 저장할 수 있습니다. 개인 경로를 담는 `config.json`은 Git에서 제외됩니다.
+
+저장소 폴더에서 예시 설정을 복사하고 실제 경로에 맞게 수정하세요.
+
+```zsh
+cp config.example.json config.json
+```
+
+```json
+{
+  "app": "/Applications/CrossOver.app",
+  "bottle_dir": "~/Library/Application Support/CrossOver/Bottles/Overwatch"
+}
+```
+
+`app`에는 `CrossOver.app` 경로를, `bottle_dir`에는 오버워치 보틀 폴더 경로를 입력합니다. 보틀은 기본 `~/Library/Application Support/CrossOver/Bottles` 폴더 안에 있어야 하며, `bottle_dir`은 그 안의 여러 보틀 중 하나를 고르는 용도입니다. 홈 디렉터리는 `~`로 쓸 수 있고, 상대 경로는 설정 파일이 있는 폴더를 기준으로 해석합니다(명령행 인수의 상대 경로는 현재 폴더 기준). 설정 파일을 만들지 않으면 기본 위치 자동 탐지를 계속 사용합니다.
 
 ## 설치 방법
 
@@ -59,7 +74,7 @@ cd ~/Downloads/crossover-nexon-overwatch-fix
 python3 installer.py --check
 ```
 
-`--check`는 설치 경로와 보틀 설정만 확인합니다. 실제 인증서 체인은 `./install.sh`가 검사하며, 이전에 설치한 보틀에서 중복 루트 인증서가 다시 등록됐다면 해당 인증서만 제거하고 다시 검증합니다.
+`--check`는 설치 경로와 보틀 설정만 확인합니다. 기본 `config.json`이 있으면 그 경로를 사용하고, `--app` 또는 `--bottle-dir` 인수가 있으면 설정 파일보다 우선합니다. 실제 인증서 체인은 `./install.sh`가 검사하며, 이전에 설치한 보틀에서 중복 루트 인증서가 다시 등록됐다면 해당 인증서만 제거하고 다시 검증합니다.
 
 CrossOver 앱과 보틀의 실제 경로를 지정하려면:
 
@@ -67,7 +82,7 @@ CrossOver 앱과 보틀의 실제 경로를 지정하려면:
 python3 installer.py --app "/Applications/CrossOver.app" --bottle-dir "/Users/사용자이름/Library/Application Support/CrossOver/Bottles/Overwatch"
 ```
 
-`사용자이름` 부분은 본인의 macOS 계정 이름으로 바꾸고, `Overwatch` 부분은 실제 보틀 폴더 이름으로 바꾸세요.
+`사용자이름` 부분은 본인의 macOS 계정 이름으로 바꾸고, `Overwatch` 부분은 실제 보틀 폴더 이름으로 바꾸세요. 별도 설정 파일을 쓰려면 `--config "/경로/config.json"`을 지정할 수 있습니다.
 
 ## CrossOver 홈에서 실행하는 방법
 
