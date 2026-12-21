@@ -106,6 +106,8 @@ python3 installer.py --app "/Applications/CrossOver.app" --bottle-dir "/Users/�
 
 CrossOver가 메뉴를 동기화하거나 업데이트하면 이 메뉴 항목이 다시 만들어져 변경 내용이 사라질 수 있습니다. 그 뒤 실행 오류가 다시 나타나면 Battle.net과 오버워치를 종료한 뒤 이 폴더에서 `./install.sh`를 다시 실행하세요. 제거 프로그램은 이 패치가 변경한 메뉴 항목의 필드만 설치 전 값으로 복원합니다.
 
+메뉴 실행기에는 실행기를 만들 당시의 CrossOver 경로가 적혀 있습니다. 그 뒤 CrossOver를 옮겼거나, 내려받은 CrossOver를 격리 속성이 남은 채 실행해 macOS가 임시 위치(`AppTranslocation`)에서 실행한 경우에는 실행기가 사라진 경로를 가리킵니다. 이 상태에서 패치를 적용하면 CrossOver 홈에서 Battle.net과 오버워치가 열리지 않습니다. 설치 프로그램은 이런 실행기를 발견하면 설치를 중단하고, 격리 속성 제거와 `cxmenu --install`로 실행기를 다시 만드는 복구 명령을 안내합니다. `python3 installer.py --check`의 `메뉴 실행기` 항목에서도 미리 확인할 수 있습니다.
+
 ## 설치 후 확인
 
 정상이라면 실행 직후 종료되지 않고, 새 오류 로그에 같은 `E01300B0`가 반복되지 않아야 합니다.

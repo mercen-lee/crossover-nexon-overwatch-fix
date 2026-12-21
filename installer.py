@@ -42,6 +42,7 @@ MENU_FILE = "cxmenu.conf"
 MENU_LAUNCHERS = frozenset(("battle.net.lnk", "overwatch.lnk", "오버워치.lnk"))
 VALUE_RE = re.compile(r'^\s*"([^"\r\n]+)"\s*=\s*"([^"\r\n]*)"\s*$')
 SECTION_RE = re.compile(r"^\[([^\]\r\n]+)\]\s*$")
+LAUNCHER_EXEC_RE = re.compile(r'^exec "([^"\r\n]+)"', re.MULTILINE)
 
 
 class PatchError(Exception):
@@ -317,8 +318,33 @@ def cxmenu_remove_spaces(section: str) -> str:
     return "".join(encoded)
 
 
-def menu_target_sections(bottle: Path, content: str) -> list[str]:
+def menu_launcher_wine(script: Path) -> Path | None:
+    """Return the Wine binary a CrossOver-generated menu launcher executes.
+
+    An unrecognized launcher format is not an error: a future CrossOver may
+    write launchers differently, and the patch must keep working then.
+    """
+    match = LAUNCHER_EXEC_RE.search(script.read_text(encoding="utf-8", errors="replace"))
+    return Path(match.group(1)) if match else None
+
+
+def stale_launcher_hint(runtime: Path, bottle: Path, target: Path, patched: bool) -> str:
+    app = runtime.parents[2]
+    steps = []
+    if patched:
+        steps.append("./uninstall.sh로 메뉴 설정을 먼저 되돌리기")
+    if "/AppTranslocation/" in str(target):
+        # macOS ran a quarantined CrossOver from a temporary copy, and the
+        # launchers were generated against that short-lived path.
+        steps.append(f"격리 속성 제거: xattr -dr com.apple.quarantine '{app}'")
+    steps.append(f"메뉴 실행기 다시 생성: '{runtime / 'bin/cxmenu'}' --bottle '{bottle.name}' --install")
+    steps.append("./install.sh 다시 실행")
+    return "\n".join(f"  {index}. {step}" for index, step in enumerate(steps, 1))
+
+
+def menu_target_sections(bottle: Path, content: str, runtime: Path) -> list[str]:
     sections = []
+    values = cxmenu_values(content)
     for line in content.splitlines():
         match = SECTION_RE.fullmatch(line)
         if not match:
@@ -328,6 +354,16 @@ def menu_target_sections(bottle: Path, content: str) -> list[str]:
             script = bottle / "desktopdata/cxmenu" / cxmenu_remove_spaces(section)
             if not script.is_file():
                 raise PatchError(f"CrossOver 메뉴 실행 파일을 찾지 못했습니다: {script}")
+            # The patch routes these menus through the launcher, so a launcher
+            # pointing at a vanished CrossOver would make the menu silently fail.
+            target = menu_launcher_wine(script)
+            if target is not None and not target.is_file():
+                patched = values.get((section, "Type")) == "Raw"
+                raise PatchError(
+                    f"CrossOver 메뉴 실행 파일이 없는 Wine 경로를 가리킵니다: {target}\n"
+                    f"메뉴 실행 파일: {script}\n"
+                    f"다음 순서로 복구한 뒤 다시 시도하세요:\n"
+                    f"{stale_launcher_hint(runtime, bottle, target, patched)}")
             sections.append(section)
     if not any(section.rsplit("/", 1)[-1].casefold() == "battle.net.lnk" for section in sections):
         raise PatchError("cxmenu.conf에 Battle.net.lnk 메뉴 항목이 없습니다")
@@ -390,9 +426,10 @@ def update_menu_values(content: str, desired: dict[tuple[str, str], str | None])
     return "".join(output)
 
 
-def menu_metadata(bottle: Path, content: str, manifest: dict) -> tuple[dict, dict[tuple[str, str], str]]:
+def menu_metadata(bottle: Path, content: str, manifest: dict,
+                  runtime: Path) -> tuple[dict, dict[tuple[str, str], str]]:
     """Validate or create the manifest-owned menu patch plan."""
-    sections = menu_target_sections(bottle, content)
+    sections = menu_target_sections(bottle, content, runtime)
     desired = menu_values_for_sections(bottle, sections)
     menu = manifest.get("menu_patch")
     if menu is None:
@@ -431,10 +468,10 @@ def menu_metadata(bottle: Path, content: str, manifest: dict) -> tuple[dict, dic
     return menu, desired
 
 
-def apply_menu_patch(bottle: Path, manifest_path: Path, manifest: dict) -> None:
+def apply_menu_patch(bottle: Path, manifest_path: Path, manifest: dict, runtime: Path) -> None:
     path = bottle / MENU_FILE
     content = path.read_text()
-    menu, desired = menu_metadata(bottle, content, manifest)
+    menu, desired = menu_metadata(bottle, content, manifest, runtime)
     original = menu["original_values"]
     values = cxmenu_values(content)
     for (section, name), value in desired.items():
@@ -650,7 +687,7 @@ def install(runtime: Path, bottle: Path, dxmt_dir: str | None = None) -> None:
             raise PatchError("설정은 적용되어 있으나 패치 파일 또는 설치 기록을 검증할 수 없습니다")
         run(["/usr/bin/codesign", "--verify", str(fix / "runtime/bin/wineloader")])
         apply_dxmt(bottle, dxmt_dir)
-        apply_menu_patch(bottle, installed, manifest)
+        apply_menu_patch(bottle, installed, manifest, runtime)
         stop_bottle_wine(runtime, bottle)
         # Wine may restore this exact root in the bottle after the first install.
         removed = wine_call(runtime, bottle, helper, "--remove-redundant-root",
@@ -671,7 +708,7 @@ def install(runtime: Path, bottle: Path, dxmt_dir: str | None = None) -> None:
 
     stop_bottle_wine(runtime, bottle)
     menu_preflight = {}
-    menu_metadata(bottle, (bottle / MENU_FILE).read_text(), menu_preflight)
+    menu_metadata(bottle, (bottle / MENU_FILE).read_text(), menu_preflight, runtime)
     # The server writes system.reg at shutdown.  Snapshot after it has stopped.
     before = config.read_text()
     values = config_values(before)
@@ -715,7 +752,7 @@ def install(runtime: Path, bottle: Path, dxmt_dir: str | None = None) -> None:
     stop_bottle_wine(runtime, bottle)
     write_atomic(config, proposed)
     try:
-        apply_menu_patch(bottle, manifest_path, manifest)
+        apply_menu_patch(bottle, manifest_path, manifest, runtime)
         if not ca_present:
             output = wine_call(runtime, bottle, helper, "--add-ca", str(fix / "digicert-g4-cross.der"))
             if CROSS_SHA1 not in output:
@@ -795,6 +832,15 @@ def uninstall(runtime: Path, bottle: Path) -> None:
     print(f"백업과 비활성화된 사본은 남겨 두었습니다: {archive}")
 
 
+def menu_launcher_status(bottle: Path, runtime: Path) -> str:
+    """Summarize launcher health for --check without failing the check."""
+    try:
+        menu_target_sections(bottle, (bottle / MENU_FILE).read_text(), runtime)
+    except (OSError, PatchError) as error:
+        return f"문제 있음\n{error}"
+    return "정상"
+
+
 def check(runtime: Path, bottle: Path) -> None:
     validate_package()
     values = config_values((bottle / "cxbottle.conf").read_text())
@@ -804,6 +850,7 @@ def check(runtime: Path, bottle: Path) -> None:
     print(f"보틀: {bottle}")
     print(f"패치 설정: {status}")
     print(f"DXMT: {describe_dxmt(bottle)}")
+    print(f"메뉴 실행기: {menu_launcher_status(bottle, runtime)}")
     print(f"공개 교차 서명 인증서: {CROSS_SHA1}")
 
 
