@@ -82,7 +82,7 @@ def load_config(path: Path) -> dict[str, str]:
         raise PatchError(f"설정 파일 JSON을 읽을 수 없습니다: {path} ({error})") from error
     if not isinstance(data, dict):
         raise PatchError(f"설정 파일은 JSON 객체여야 합니다: {path}")
-    unknown = set(data) - {"app", "bottle_dir"}
+    unknown = set(data) - {"app", "bottle_dir", "dxmt_dir"}
     if unknown:
         raise PatchError(f"알 수 없는 설정 항목: {', '.join(sorted(unknown))}")
     result = {}
@@ -149,6 +149,73 @@ def find_bottle(given: str | None, *, require_game: bool = True) -> Path:
         raise PatchError("64비트 CrossOver 보틀만 지원합니다")
     reject_unsupported_path(bottle)
     return bottle
+
+
+DXMT_REQUIRED = (
+    "x86_64-windows/d3d11.dll",
+    "x86_64-windows/dxgi.dll",
+    "x86_64-windows/winemetal.dll",
+    "i386-windows/d3d11.dll",
+    "i386-windows/dxgi.dll",
+    "i386-windows/winemetal.dll",
+    "x86_64-unix/winemetal.so",
+)
+
+
+def game_running() -> bool:
+    result = subprocess.run(["/usr/bin/pgrep", "-f", r"Overwatch\.exe|Battle\.net\.exe"],
+                            capture_output=True)
+    return result.returncode == 0
+
+
+def apply_dxmt(bottle: Path, dxmt_dir: str | None) -> None:
+    """Point the private runtime's lib/dxmt at a custom DXMT build, or restore it.
+
+    The bundled folder is kept as lib/dxmt.orig and moved back when dxmt_dir
+    is unset.  Only the patch's private runtime is touched, never CrossOver.app.
+    """
+    lib = bottle / "overwatch-cert-fix/runtime/lib"
+    link = lib / "dxmt"
+    orig = lib / "dxmt.orig"
+    if dxmt_dir:
+        target = Path(dxmt_dir).expanduser().resolve()
+        missing = [rel for rel in DXMT_REQUIRED if not (target / rel).is_file()]
+        if missing:
+            raise PatchError(f"dxmt_dir에 DXMT 빌드 파일이 없습니다 ({', '.join(missing)}): {target}")
+        if link.is_symlink() and link.resolve() == target:
+            print(f"DXMT: 사용자 빌드 사용 중 ({target})")
+            return
+    elif not link.is_symlink():
+        return  # bundled DXMT already active
+    if game_running():
+        raise PatchError("Battle.net/오버워치가 실행 중입니다. 종료한 뒤 DXMT 경로를 바꾸세요")
+    if dxmt_dir:
+        if link.is_symlink():
+            link.unlink()
+        elif link.is_dir():
+            if orig.exists():
+                raise PatchError(f"{orig}가 이미 있어 원래 DXMT를 보관할 수 없습니다")
+            link.rename(orig)
+        link.symlink_to(target, target_is_directory=True)
+        if not (target / "x86_64-windows/nvngx.dll").is_file() and (orig / "x86_64-windows/nvngx.dll").is_file():
+            print("참고: 사용자 빌드에 nvngx.dll(DLSS)이 없습니다. 필요하면 "
+                  f"{orig / 'x86_64-windows/nvngx.dll'}를 복사하세요")
+        print(f"DXMT: 사용자 빌드로 연결했습니다 ({target})")
+    else:
+        if not orig.is_dir():
+            raise PatchError(f"원래 DXMT 폴더({orig})가 없어 되돌릴 수 없습니다")
+        link.unlink()
+        orig.rename(link)
+        print("DXMT: CrossOver 기본 DXMT로 되돌렸습니다")
+
+
+def describe_dxmt(bottle: Path) -> str:
+    link = bottle / "overwatch-cert-fix/runtime/lib/dxmt"
+    if link.is_symlink():
+        return f"사용자 빌드 ({os.readlink(link)})"
+    if link.is_dir():
+        return "CrossOver 기본"
+    return "없음"
 
 
 def expected_values(bottle: Path) -> dict[tuple[str, str], str]:
@@ -598,7 +665,7 @@ def stop_bottle_wine(runtime: Path, bottle: Path) -> None:
         raise PatchError(f"대상 보틀의 Wine 종료 실패: {result.stderr.strip()}")
 
 
-def install(runtime: Path, bottle: Path) -> None:
+def install(runtime: Path, bottle: Path, dxmt_dir: str | None = None) -> None:
     validate_package()
     ensure_toolchain(runtime, bottle)
     fix = bottle / "overwatch-cert-fix"
@@ -619,6 +686,7 @@ def install(runtime: Path, bottle: Path) -> None:
             not (fix / "runtime/bin/wineloader").is_file()):
             raise PatchError("설정은 적용되어 있으나 패치 파일 또는 설치 기록을 검증할 수 없습니다")
         run(["/usr/bin/codesign", "--verify", str(fix / "runtime/bin/wineloader")])
+        apply_dxmt(bottle, dxmt_dir)
         apply_menu_patch(bottle, installed, manifest, runtime)
         stop_bottle_wine(runtime, bottle)
         # Wine may restore this exact root in the bottle after the first install.
@@ -651,6 +719,7 @@ def install(runtime: Path, bottle: Path) -> None:
     ca_present = winereg_has(bottle, "CA", CROSS_SHA1)
     original_root_present = winereg_has(bottle, "Root", SELF_G4_SHA1)
     original_hashes = clone_engine(runtime, fix)
+    apply_dxmt(bottle, dxmt_dir)
     build_filter(bottle, fix)
     helper = fix / "gamescale-pin-probe.exe"
     shutil.copy2(PACKAGE / "probe/gamescale-pin-probe.exe", helper)
@@ -780,6 +849,7 @@ def check(runtime: Path, bottle: Path) -> None:
     print(f"CrossOver: {runtime.parent.parent.parent}")
     print(f"보틀: {bottle}")
     print(f"패치 설정: {status}")
+    print(f"DXMT: {describe_dxmt(bottle)}")
     print(f"메뉴 실행기: {menu_launcher_status(bottle, runtime)}")
     print(f"공개 교차 서명 인증서: {CROSS_SHA1}")
 
@@ -789,6 +859,7 @@ def main() -> int:
     parser.add_argument("--config", help="경로 설정 JSON (기본값: 저장소의 config.json)")
     parser.add_argument("--app", help="CrossOver.app 경로 (설정 파일 값보다 우선)")
     parser.add_argument("--bottle-dir", help="대상 보틀 경로 (설정 파일 값보다 우선)")
+    parser.add_argument("--dxmt-dir", help="사용자 DXMT 빌드(install 폴더) 경로 (설정 파일 값보다 우선, 빈 문자열이면 기본 DXMT)")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--check", action="store_true", help="읽기 전용 사전 점검")
     operation.add_argument("--uninstall", action="store_true", help="패치가 추가한 항목 되돌리기")
@@ -799,6 +870,7 @@ def main() -> int:
     settings = load_config(config_path)
     app_path = args.app or settings.get("app")
     bottle_path = args.bottle_dir or settings.get("bottle_dir")
+    dxmt_dir = args.dxmt_dir if args.dxmt_dir is not None else settings.get("dxmt_dir")
     bottle = find_bottle(bottle_path, require_game=not args.uninstall)
     if args.uninstall:
         runtime = bottle / "overwatch-cert-fix/runtime"
@@ -811,7 +883,7 @@ def main() -> int:
     elif args.uninstall:
         uninstall(runtime, bottle)
     else:
-        install(runtime, bottle)
+        install(runtime, bottle, dxmt_dir or None)
     return 0
 
 

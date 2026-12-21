@@ -47,11 +47,25 @@ cp config.example.json config.json
 ```json
 {
   "app": "/Applications/CrossOver.app",
-  "bottle_dir": "~/Library/Application Support/CrossOver/Bottles/Overwatch"
+  "bottle_dir": "~/Library/Application Support/CrossOver/Bottles/Overwatch",
+  "dxmt_dir": ""
 }
 ```
 
-`app`에는 `CrossOver.app` 경로를, `bottle_dir`에는 오버워치 보틀 폴더 경로를 입력합니다. 보틀은 기본 `~/Library/Application Support/CrossOver/Bottles` 폴더 안에 있어야 하며, `bottle_dir`은 그 안의 여러 보틀 중 하나를 고르는 용도입니다. 홈 디렉터리는 `~`로 쓸 수 있고, 상대 경로는 설정 파일이 있는 폴더를 기준으로 해석합니다(명령행 인수의 상대 경로는 현재 폴더 기준). 설정 파일을 만들지 않으면 기본 위치 자동 탐지를 계속 사용합니다.
+`app`: `CrossOver.app` 경로
+`bottle_dir`: 오버워치 보틀 폴더 경로를 입력
+- 보틀은 기본 `~/Library/Application Support/CrossOver/Bottles` 폴더 안에 있어야 하며, `bottle_dir`은 그 안의 여러 보틀 중 하나를 고르는 용도
+- 홈 디렉터리는 `~`로 기입
+- 상대 경로는 설정 파일이 있는 폴더를 기준으로 해석
+- 설정 파일을 만들지 않으면 기본 위치 자동 탐지를 계속 사용
+
+`dxmt_dir`(optional): dxmt 설치 폴더 직접 지정 (심볼릭 링크로 연결)
+- 주의: 링크된 뒤에는 DXMT를 다시 빌드해 `meson install`만 하면 바로 반영되므로, 그 전에 Battle.net과 오버워치를 모두 종료하세요. 
+- 직접 빌드한 DXMT의 설치 폴더(`meson install` 결과로 `x86_64-windows`, `i386-windows`, `x86_64-unix`가 들어 있는 폴더)를 지정
+- 패치가 만든 비공개 런타임의 `runtime/lib/dxmt`를 그 폴더로 향하는 심볼릭 링크로 변환
+- 원래 폴더는 `runtime/lib/dxmt.orig`로 보관
+- `dxmt_dir`을 비우고 `./install.sh`를 다시 실행하면 되돌아감
+- `--dxmt-dir`로 지정 가능
 
 ## 설치 방법
 
