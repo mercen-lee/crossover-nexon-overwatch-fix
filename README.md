@@ -60,12 +60,62 @@ cp config.example.json config.json
 - 설정 파일을 만들지 않으면 기본 위치 자동 탐지를 계속 사용
 
 `dxmt_dir`(optional): dxmt 설치 폴더 직접 지정 (심볼릭 링크로 연결)
+- 비워 두면 CrossOver에 포함된 DXMT를 복제해서 사용 (CrossOver 26.3 기준 v0.72 계열, 그림스보튼(Grimsvotn) 맵 로딩 화면에서 멈추는 문제가 있음_
+- DXMT v0.80 이상에서 수정됨 ([3Shain/dxmt@589adb7](https://github.com/3Shain/dxmt/commit/589adb7))
+
 - 주의: 링크된 뒤에는 DXMT를 다시 빌드해 `meson install`만 하면 바로 반영되므로, 그 전에 Battle.net과 오버워치를 모두 종료하세요. 
 - 직접 빌드한 DXMT의 설치 폴더(`meson install` 결과로 `x86_64-windows`, `i386-windows`, `x86_64-unix`가 들어 있는 폴더)를 지정
+- 직접 빌드하지 않아도 [DXMT 릴리스](https://github.com/3Shain/dxmt/releases)의 `dxmt-vX.YY.tar.gz`를 풀어서 나온 `vX.YY` 폴더를 그대로 지정하면 됨 (예: `"dxmt_dir": "~/dxmt/v0.81"`)
 - 패치가 만든 비공개 런타임의 `runtime/lib/dxmt`를 그 폴더로 향하는 심볼릭 링크로 변환
 - 원래 폴더는 `runtime/lib/dxmt.orig`로 보관
 - `dxmt_dir`을 비우고 `./install.sh`를 다시 실행하면 되돌아감
 - `--dxmt-dir`로 지정 가능
+
+### DXMT 소스에서 빌드해서 연결하기
+
+GitHub의 DXMT 소스를 받아 meson으로 빌드하고, 설치 폴더(`--prefix`)를 `dxmt_dir`로 지정하는 방식입니다. 최신 `main`을 쓰거나 DXMT를 직접 고쳐 볼 때 사용합니다.
+
+1. 소스 받기
+
+```zsh
+git clone --recurse-submodules https://github.com/3Shain/dxmt.git ~/dev/dxmt
+cd ~/dev/dxmt
+```
+
+2. 빌드 도구 준비 (한 번만): Xcode + Metal Toolchain, meson/ninja, llvm-mingw, x86_64용 LLVM 15, Wine 헤더가 필요합니다. 자세한 절차는 DXMT의 [docs/DEVELOPMENT.md](https://github.com/3Shain/dxmt/blob/main/docs/DEVELOPMENT.md)와 CI 설정(`.github/workflows/ci.yml`)을 따릅니다. 아래 예시는 이 도구들을 `toolchains/` 아래에 둔 경우입니다.
+
+```zsh
+xcodebuild -downloadComponent MetalToolchain   # metal 컴파일러가 없을 때
+export PATH="$PWD/toolchains/venv/bin:$PWD/toolchains/llvm-mingw-<버전>-ucrt-macos-universal/bin:$PATH"
+```
+
+3. 64비트 + 32비트 빌드 후 설치 폴더로 설치
+
+```zsh
+meson setup --cross-file build-win64.txt --buildtype release --strip \
+  -Denable_nvapi=true \
+  -Dnative_llvm_path="$PWD/toolchains/llvm" \
+  -Dwine_install_path="$PWD/toolchains/wine" \
+  --prefix "$PWD/install" build
+meson compile -C build && meson install -C build
+
+meson setup --cross-file build-win32.txt --buildtype release --strip \
+  -Dwine_install_path="$PWD/toolchains/wine" \
+  --prefix "$PWD/install" build32
+meson compile -C build32 && meson install -C build32
+```
+
+4. `config.json`에 설치 폴더를 지정하고 `./install.sh` 실행
+
+```json
+{
+  "dxmt_dir": "~/dev/dxmt/install"
+}
+```
+
+- 이후 소스를 고치면 Battle.net과 오버워치를 모두 끈 뒤 `meson compile`, `meson install`만 다시 실행하면 됩니다(`meson setup`은 처음 한 번만).
+- meson 빌드 결과에는 `nvngx.dll`(DLSS)이 없습니다. 필요하면 `runtime/lib/dxmt.orig/x86_64-windows/nvngx.dll`을 `install/x86_64-windows/`에 복사하세요.
+- 빌드가 번거로우면 [DXMT 릴리스](https://github.com/3Shain/dxmt/releases)를 풀어서 나온 폴더를 지정해도 됩니다.
 
 ## 설치 방법
 
