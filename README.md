@@ -36,7 +36,86 @@ macOS에서 CrossOver가 인증서를 가져오는 순서 때문에, 같은 Digi
 
 폴더 구성: `install.sh`는 설치, `uninstall.sh`는 원상복구, `installer.py`는 실제 설치 코드입니다. `native/`와 `probe/`에는 소스와 진단 도구가 있고 `certs/`에는 지문을 고정해 검증하는 공개 인증서가 들어 있습니다. `.gitignore`는 빌드 산출물과 임시 로그를 제외합니다. `.sh`는 macOS의 zsh에서 실행됩니다. Finder에서 더블클릭하면 실행 대신 편집기로 열릴 수 있으므로 Terminal에서 실행하세요.
 
-설치 프로그램은 CrossOver 앱과 오버워치 보틀을 자동으로 찾습니다. 여러 CrossOver 앱 또는 오버워치 보틀을 쓰는 경우에는 아래의 고급 실행 방법으로 경로를 지정할 수 있습니다.
+설치 프로그램은 기본 설치 위치에서 CrossOver 앱과 오버워치 보틀을 자동으로 찾습니다. CrossOver 앱이 다른 위치에 있거나 오버워치 보틀이 여러 개라면 경로를 매번 명령행에 입력하는 대신 로컬 설정 파일에 저장할 수 있습니다. 개인 경로를 담는 `config.json`은 Git에서 제외됩니다.
+
+저장소 폴더에서 예시 설정을 복사하고 실제 경로에 맞게 수정하세요.
+
+```zsh
+cp config.example.json config.json
+```
+
+```json
+{
+  "app": "/Applications/CrossOver.app",
+  "bottle_dir": "~/Library/Application Support/CrossOver/Bottles/Overwatch",
+  "dxmt_dir": ""
+}
+```
+
+`app`: `CrossOver.app` 경로
+`bottle_dir`: 오버워치 보틀 폴더 경로를 입력
+- 보틀은 기본 `~/Library/Application Support/CrossOver/Bottles` 폴더 안에 있어야 하며, `bottle_dir`은 그 안의 여러 보틀 중 하나를 고르는 용도
+- 홈 디렉터리는 `~`로 기입
+- 상대 경로는 설정 파일이 있는 폴더를 기준으로 해석
+- 설정 파일을 만들지 않으면 기본 위치 자동 탐지를 계속 사용
+
+`dxmt_dir`(optional): dxmt 설치 폴더 직접 지정 (심볼릭 링크로 연결)
+- 비워 두면 CrossOver에 포함된 DXMT를 복제해서 사용 (CrossOver 26.3 기준 v0.72 계열, 그림스보튼(Grimsvotn) 맵 로딩 화면에서 멈추는 문제가 있음_
+- DXMT v0.80 이상에서 수정됨 ([3Shain/dxmt@589adb7](https://github.com/3Shain/dxmt/commit/589adb7))
+
+- 주의: 링크된 뒤에는 DXMT를 다시 빌드해 `meson install`만 하면 바로 반영되므로, 그 전에 Battle.net과 오버워치를 모두 종료하세요. 
+- 직접 빌드한 DXMT의 설치 폴더(`meson install` 결과로 `x86_64-windows`, `i386-windows`, `x86_64-unix`가 들어 있는 폴더)를 지정
+- 직접 빌드하지 않아도 [DXMT 릴리스](https://github.com/3Shain/dxmt/releases)의 `dxmt-vX.YY.tar.gz`를 풀어서 나온 `vX.YY` 폴더를 그대로 지정하면 됨 (예: `"dxmt_dir": "~/dxmt/v0.81"`)
+- 패치가 만든 비공개 런타임의 `runtime/lib/dxmt`를 그 폴더로 향하는 심볼릭 링크로 변환
+- 원래 폴더는 `runtime/lib/dxmt.orig`로 보관
+- `dxmt_dir`을 비우고 `./install.sh`를 다시 실행하면 되돌아감
+- `--dxmt-dir`로 지정 가능
+
+### DXMT 소스에서 빌드해서 연결하기
+
+GitHub의 DXMT 소스를 받아 meson으로 빌드하고, 설치 폴더(`--prefix`)를 `dxmt_dir`로 지정하는 방식입니다. 최신 `main`을 쓰거나 DXMT를 직접 고쳐 볼 때 사용합니다.
+
+1. 소스 받기
+
+```zsh
+git clone --recurse-submodules https://github.com/3Shain/dxmt.git ~/dev/dxmt
+cd ~/dev/dxmt
+```
+
+2. 빌드 도구 준비 (한 번만): Xcode + Metal Toolchain, meson/ninja, llvm-mingw, x86_64용 LLVM 15, Wine 헤더가 필요합니다. 자세한 절차는 DXMT의 [docs/DEVELOPMENT.md](https://github.com/3Shain/dxmt/blob/main/docs/DEVELOPMENT.md)와 CI 설정(`.github/workflows/ci.yml`)을 따릅니다. 아래 예시는 이 도구들을 `toolchains/` 아래에 둔 경우입니다.
+
+```zsh
+xcodebuild -downloadComponent MetalToolchain   # metal 컴파일러가 없을 때
+export PATH="$PWD/toolchains/venv/bin:$PWD/toolchains/llvm-mingw-<버전>-ucrt-macos-universal/bin:$PATH"
+```
+
+3. 64비트 + 32비트 빌드 후 설치 폴더로 설치
+
+```zsh
+meson setup --cross-file build-win64.txt --buildtype release --strip \
+  -Denable_nvapi=true \
+  -Dnative_llvm_path="$PWD/toolchains/llvm" \
+  -Dwine_install_path="$PWD/toolchains/wine" \
+  --prefix "$PWD/install" build
+meson compile -C build && meson install -C build
+
+meson setup --cross-file build-win32.txt --buildtype release --strip \
+  -Dwine_install_path="$PWD/toolchains/wine" \
+  --prefix "$PWD/install" build32
+meson compile -C build32 && meson install -C build32
+```
+
+4. `config.json`에 설치 폴더를 지정하고 `./install.sh` 실행
+
+```json
+{
+  "dxmt_dir": "~/dev/dxmt/install"
+}
+```
+
+- 이후 소스를 고치면 Battle.net과 오버워치를 모두 끈 뒤 `meson compile`, `meson install`만 다시 실행하면 됩니다(`meson setup`은 처음 한 번만).
+- meson 빌드 결과에는 `nvngx.dll`(DLSS)이 없습니다. 필요하면 `runtime/lib/dxmt.orig/x86_64-windows/nvngx.dll`을 `install/x86_64-windows/`에 복사하세요.
+- 빌드가 번거로우면 [DXMT 릴리스](https://github.com/3Shain/dxmt/releases)를 풀어서 나온 폴더를 지정해도 됩니다.
 
 ## 설치 방법
 
@@ -59,7 +138,7 @@ cd ~/Downloads/crossover-nexon-overwatch-fix
 python3 installer.py --check
 ```
 
-`--check`는 설치 경로와 보틀 설정만 확인합니다. 실제 인증서 체인은 `./install.sh`가 검사하며, 이전에 설치한 보틀에서 중복 루트 인증서가 다시 등록됐다면 해당 인증서만 제거하고 다시 검증합니다.
+`--check`는 설치 경로와 보틀 설정만 확인합니다. 기본 `config.json`이 있으면 그 경로를 사용하고, `--app` 또는 `--bottle-dir` 인수가 있으면 설정 파일보다 우선합니다. 실제 인증서 체인은 `./install.sh`가 검사하며, 이전에 설치한 보틀에서 중복 루트 인증서가 다시 등록됐다면 해당 인증서만 제거하고 다시 검증합니다.
 
 CrossOver 앱과 보틀의 실제 경로를 지정하려면:
 
@@ -67,7 +146,7 @@ CrossOver 앱과 보틀의 실제 경로를 지정하려면:
 python3 installer.py --app "/Applications/CrossOver.app" --bottle-dir "/Users/사용자이름/Library/Application Support/CrossOver/Bottles/Overwatch"
 ```
 
-`사용자이름` 부분은 본인의 macOS 계정 이름으로 바꾸고, `Overwatch` 부분은 실제 보틀 폴더 이름으로 바꾸세요.
+`사용자이름` 부분은 본인의 macOS 계정 이름으로 바꾸고, `Overwatch` 부분은 실제 보틀 폴더 이름으로 바꾸세요. 별도 설정 파일을 쓰려면 `--config "/경로/config.json"`을 지정할 수 있습니다.
 
 ## CrossOver 홈에서 실행하는 방법
 
@@ -76,6 +155,8 @@ python3 installer.py --app "/Applications/CrossOver.app" --bottle-dir "/Users/�
 설치 프로그램은 대상 보틀의 Battle.net 및 오버워치 메뉴 항목을 `Raw` 형식으로 바꾸고, CrossOver가 보틀 안에 생성한 셸 실행기를 연결합니다. 따라서 CrossOver 홈에서 해당 항목을 실행해도 보틀의 사설 Wine 런타임으로 시작합니다.
 
 CrossOver가 메뉴를 동기화하거나 업데이트하면 이 메뉴 항목이 다시 만들어져 변경 내용이 사라질 수 있습니다. 그 뒤 실행 오류가 다시 나타나면 Battle.net과 오버워치를 종료한 뒤 이 폴더에서 `./install.sh`를 다시 실행하세요. 제거 프로그램은 이 패치가 변경한 메뉴 항목의 필드만 설치 전 값으로 복원합니다.
+
+메뉴 실행기에는 실행기를 만들 당시의 CrossOver 경로가 적혀 있습니다. 그 뒤 CrossOver를 옮겼거나, 내려받은 CrossOver를 격리 속성이 남은 채 실행해 macOS가 임시 위치(`AppTranslocation`)에서 실행한 경우에는 실행기가 사라진 경로를 가리킵니다. 이 상태에서 패치를 적용하면 CrossOver 홈에서 Battle.net과 오버워치가 열리지 않습니다. 설치 프로그램은 이런 실행기를 발견하면 설치를 중단하고, 격리 속성 제거와 `cxmenu --install`로 실행기를 다시 만드는 복구 명령을 안내합니다. `python3 installer.py --check`의 `메뉴 실행기` 항목에서도 미리 확인할 수 있습니다.
 
 ## 설치 후 확인
 

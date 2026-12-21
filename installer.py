@@ -25,6 +25,7 @@ CROSS_SHA1 = "A99D5B79E9F1CDA59CDAB6373169D5353F5874C6"
 SELF_G4_SHA1 = "DDFB16CD4931C973A2037D3FC83A4D7D775D05E4"
 PIN_SHA1 = "0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43"
 PACKAGE = Path(__file__).resolve().parent
+DEFAULT_CONFIG = PACKAGE / "config.json"
 DEFAULT_BOTTLES = Path.home() / "Library/Application Support/CrossOver/Bottles"
 ENGINE_FILES = (
     "bin/wineloader",
@@ -41,6 +42,7 @@ MENU_FILE = "cxmenu.conf"
 MENU_LAUNCHERS = frozenset(("battle.net.lnk", "overwatch.lnk", "오버워치.lnk"))
 VALUE_RE = re.compile(r'^\s*"([^"\r\n]+)"\s*=\s*"([^"\r\n]*)"\s*$')
 SECTION_RE = re.compile(r"^\[([^\]\r\n]+)\]\s*$")
+LAUNCHER_EXEC_RE = re.compile(r'^exec "([^"\r\n]+)"', re.MULTILINE)
 
 
 class PatchError(Exception):
@@ -70,6 +72,32 @@ def reject_unsupported_path(path: Path) -> None:
         raise PatchError(f"이 경로에는 지원하지 않는 문자가 있습니다: {path}")
 
 
+def load_config(path: Path) -> dict[str, str]:
+    """Load optional per-user paths without requiring a config file."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise PatchError(f"설정 파일 JSON을 읽을 수 없습니다: {path} ({error})") from error
+    if not isinstance(data, dict):
+        raise PatchError(f"설정 파일은 JSON 객체여야 합니다: {path}")
+    unknown = set(data) - {"app", "bottle_dir", "dxmt_dir"}
+    if unknown:
+        raise PatchError(f"알 수 없는 설정 항목: {', '.join(sorted(unknown))}")
+    result = {}
+    for key, value in data.items():
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            raise PatchError(f"설정 항목 {key}는 경로 문자열이어야 합니다")
+        configured = Path(value).expanduser()
+        if not configured.is_absolute():
+            configured = path.parent / configured
+        result[key] = str(configured)
+    return result
+
+
 def find_app(given: str | None) -> Path:
     candidates = [Path(given)] if given else [Path("/Applications/CrossOver.app"),
                                              Path.home() / "Applications/CrossOver.app"]
@@ -77,9 +105,14 @@ def find_app(given: str | None) -> Path:
         app = path.expanduser().resolve()
         info = app / "Contents/Info.plist"
         if not info.is_file():
+            if given:
+                raise PatchError(f"지정한 경로에 CrossOver.app이 없습니다 (Info.plist 없음): {app}")
             continue
         data = plistlib.loads(info.read_bytes())
         if data.get("CFBundleIdentifier") != "com.codeweavers.CrossOver":
+            if given:
+                raise PatchError(f"지정한 앱이 CrossOver가 아닙니다 "
+                                 f"(번들 ID: {data.get('CFBundleIdentifier')}): {app}")
             continue
         root = app / "Contents/SharedSupport/CrossOver"
         if not (root / "bin/wine").is_file() or not (root / "bin/wineserver").is_file():
@@ -89,7 +122,7 @@ def find_app(given: str | None) -> Path:
                 raise PatchError(f"CrossOver 실행 파일 없음: {relative}")
         reject_unsupported_path(root)
         return root
-    raise PatchError("/Applications 또는 ~/Applications에서 CrossOver.app을 찾지 못했습니다")
+    raise PatchError("CrossOver.app을 찾지 못했습니다. config.json의 app 항목 또는 --app으로 경로를 지정하세요")
 
 
 def find_bottle(given: str | None, *, require_game: bool = True) -> Path:
@@ -101,7 +134,7 @@ def find_bottle(given: str | None, *, require_game: bool = True) -> Path:
                    ((path / "drive_c/Program Files (x86)/Overwatch/_retail_/Overwatch.exe").is_file()
                     if require_game else (path / "overwatch-cert-fix/fix-manifest.json").is_file())]
         if len(matches) != 1:
-            raise PatchError(f"오버워치 보틀 {len(matches)}개 발견. --bottle-dir로 대상 보틀을 지정하세요")
+            raise PatchError(f"오버워치 보틀 {len(matches)}개 발견. config.json의 bottle_dir 항목 또는 --bottle-dir로 지정하세요")
         bottle = matches[0].resolve()
     if bottle.parent != DEFAULT_BOTTLES.resolve():
         raise PatchError("기본 CrossOver Bottles 폴더의 보틀만 지원합니다")
@@ -116,6 +149,73 @@ def find_bottle(given: str | None, *, require_game: bool = True) -> Path:
         raise PatchError("64비트 CrossOver 보틀만 지원합니다")
     reject_unsupported_path(bottle)
     return bottle
+
+
+DXMT_REQUIRED = (
+    "x86_64-windows/d3d11.dll",
+    "x86_64-windows/dxgi.dll",
+    "x86_64-windows/winemetal.dll",
+    "i386-windows/d3d11.dll",
+    "i386-windows/dxgi.dll",
+    "i386-windows/winemetal.dll",
+    "x86_64-unix/winemetal.so",
+)
+
+
+def game_running() -> bool:
+    result = subprocess.run(["/usr/bin/pgrep", "-f", r"Overwatch\.exe|Battle\.net\.exe"],
+                            capture_output=True)
+    return result.returncode == 0
+
+
+def apply_dxmt(bottle: Path, dxmt_dir: str | None) -> None:
+    """Point the private runtime's lib/dxmt at a custom DXMT build, or restore it.
+
+    The bundled folder is kept as lib/dxmt.orig and moved back when dxmt_dir
+    is unset.  Only the patch's private runtime is touched, never CrossOver.app.
+    """
+    lib = bottle / "overwatch-cert-fix/runtime/lib"
+    link = lib / "dxmt"
+    orig = lib / "dxmt.orig"
+    if dxmt_dir:
+        target = Path(dxmt_dir).expanduser().resolve()
+        missing = [rel for rel in DXMT_REQUIRED if not (target / rel).is_file()]
+        if missing:
+            raise PatchError(f"dxmt_dir에 DXMT 빌드 파일이 없습니다 ({', '.join(missing)}): {target}")
+        if link.is_symlink() and link.resolve() == target:
+            print(f"DXMT: 사용자 빌드 사용 중 ({target})")
+            return
+    elif not link.is_symlink():
+        return  # bundled DXMT already active
+    if game_running():
+        raise PatchError("Battle.net/오버워치가 실행 중입니다. 종료한 뒤 DXMT 경로를 바꾸세요")
+    if dxmt_dir:
+        if link.is_symlink():
+            link.unlink()
+        elif link.is_dir():
+            if orig.exists():
+                raise PatchError(f"{orig}가 이미 있어 원래 DXMT를 보관할 수 없습니다")
+            link.rename(orig)
+        link.symlink_to(target, target_is_directory=True)
+        if not (target / "x86_64-windows/nvngx.dll").is_file() and (orig / "x86_64-windows/nvngx.dll").is_file():
+            print("참고: 사용자 빌드에 nvngx.dll(DLSS)이 없습니다. 필요하면 "
+                  f"{orig / 'x86_64-windows/nvngx.dll'}를 복사하세요")
+        print(f"DXMT: 사용자 빌드로 연결했습니다 ({target})")
+    else:
+        if not orig.is_dir():
+            raise PatchError(f"원래 DXMT 폴더({orig})가 없어 되돌릴 수 없습니다")
+        link.unlink()
+        orig.rename(link)
+        print("DXMT: CrossOver 기본 DXMT로 되돌렸습니다")
+
+
+def describe_dxmt(bottle: Path) -> str:
+    link = bottle / "overwatch-cert-fix/runtime/lib/dxmt"
+    if link.is_symlink():
+        return f"사용자 빌드 ({os.readlink(link)})"
+    if link.is_dir():
+        return "CrossOver 기본"
+    return "없음"
 
 
 def expected_values(bottle: Path) -> dict[tuple[str, str], str]:
@@ -218,8 +318,33 @@ def cxmenu_remove_spaces(section: str) -> str:
     return "".join(encoded)
 
 
-def menu_target_sections(bottle: Path, content: str) -> list[str]:
+def menu_launcher_wine(script: Path) -> Path | None:
+    """Return the Wine binary a CrossOver-generated menu launcher executes.
+
+    An unrecognized launcher format is not an error: a future CrossOver may
+    write launchers differently, and the patch must keep working then.
+    """
+    match = LAUNCHER_EXEC_RE.search(script.read_text(encoding="utf-8", errors="replace"))
+    return Path(match.group(1)) if match else None
+
+
+def stale_launcher_hint(runtime: Path, bottle: Path, target: Path, patched: bool) -> str:
+    app = runtime.parents[2]
+    steps = []
+    if patched:
+        steps.append("./uninstall.sh로 메뉴 설정을 먼저 되돌리기")
+    if "/AppTranslocation/" in str(target):
+        # macOS ran a quarantined CrossOver from a temporary copy, and the
+        # launchers were generated against that short-lived path.
+        steps.append(f"격리 속성 제거: xattr -dr com.apple.quarantine '{app}'")
+    steps.append(f"메뉴 실행기 다시 생성: '{runtime / 'bin/cxmenu'}' --bottle '{bottle.name}' --install")
+    steps.append("./install.sh 다시 실행")
+    return "\n".join(f"  {index}. {step}" for index, step in enumerate(steps, 1))
+
+
+def menu_target_sections(bottle: Path, content: str, runtime: Path) -> list[str]:
     sections = []
+    values = cxmenu_values(content)
     for line in content.splitlines():
         match = SECTION_RE.fullmatch(line)
         if not match:
@@ -229,6 +354,16 @@ def menu_target_sections(bottle: Path, content: str) -> list[str]:
             script = bottle / "desktopdata/cxmenu" / cxmenu_remove_spaces(section)
             if not script.is_file():
                 raise PatchError(f"CrossOver 메뉴 실행 파일을 찾지 못했습니다: {script}")
+            # The patch routes these menus through the launcher, so a launcher
+            # pointing at a vanished CrossOver would make the menu silently fail.
+            target = menu_launcher_wine(script)
+            if target is not None and not target.is_file():
+                patched = values.get((section, "Type")) == "Raw"
+                raise PatchError(
+                    f"CrossOver 메뉴 실행 파일이 없는 Wine 경로를 가리킵니다: {target}\n"
+                    f"메뉴 실행 파일: {script}\n"
+                    f"다음 순서로 복구한 뒤 다시 시도하세요:\n"
+                    f"{stale_launcher_hint(runtime, bottle, target, patched)}")
             sections.append(section)
     if not any(section.rsplit("/", 1)[-1].casefold() == "battle.net.lnk" for section in sections):
         raise PatchError("cxmenu.conf에 Battle.net.lnk 메뉴 항목이 없습니다")
@@ -291,9 +426,10 @@ def update_menu_values(content: str, desired: dict[tuple[str, str], str | None])
     return "".join(output)
 
 
-def menu_metadata(bottle: Path, content: str, manifest: dict) -> tuple[dict, dict[tuple[str, str], str]]:
+def menu_metadata(bottle: Path, content: str, manifest: dict,
+                  runtime: Path) -> tuple[dict, dict[tuple[str, str], str]]:
     """Validate or create the manifest-owned menu patch plan."""
-    sections = menu_target_sections(bottle, content)
+    sections = menu_target_sections(bottle, content, runtime)
     desired = menu_values_for_sections(bottle, sections)
     menu = manifest.get("menu_patch")
     if menu is None:
@@ -332,10 +468,10 @@ def menu_metadata(bottle: Path, content: str, manifest: dict) -> tuple[dict, dic
     return menu, desired
 
 
-def apply_menu_patch(bottle: Path, manifest_path: Path, manifest: dict) -> None:
+def apply_menu_patch(bottle: Path, manifest_path: Path, manifest: dict, runtime: Path) -> None:
     path = bottle / MENU_FILE
     content = path.read_text()
-    menu, desired = menu_metadata(bottle, content, manifest)
+    menu, desired = menu_metadata(bottle, content, manifest, runtime)
     original = menu["original_values"]
     values = cxmenu_values(content)
     for (section, name), value in desired.items():
@@ -529,7 +665,7 @@ def stop_bottle_wine(runtime: Path, bottle: Path) -> None:
         raise PatchError(f"대상 보틀의 Wine 종료 실패: {result.stderr.strip()}")
 
 
-def install(runtime: Path, bottle: Path) -> None:
+def install(runtime: Path, bottle: Path, dxmt_dir: str | None = None) -> None:
     validate_package()
     ensure_toolchain(runtime, bottle)
     fix = bottle / "overwatch-cert-fix"
@@ -550,7 +686,8 @@ def install(runtime: Path, bottle: Path) -> None:
             not (fix / "runtime/bin/wineloader").is_file()):
             raise PatchError("설정은 적용되어 있으나 패치 파일 또는 설치 기록을 검증할 수 없습니다")
         run(["/usr/bin/codesign", "--verify", str(fix / "runtime/bin/wineloader")])
-        apply_menu_patch(bottle, installed, manifest)
+        apply_dxmt(bottle, dxmt_dir)
+        apply_menu_patch(bottle, installed, manifest, runtime)
         stop_bottle_wine(runtime, bottle)
         # Wine may restore this exact root in the bottle after the first install.
         removed = wine_call(runtime, bottle, helper, "--remove-redundant-root",
@@ -571,7 +708,7 @@ def install(runtime: Path, bottle: Path) -> None:
 
     stop_bottle_wine(runtime, bottle)
     menu_preflight = {}
-    menu_metadata(bottle, (bottle / MENU_FILE).read_text(), menu_preflight)
+    menu_metadata(bottle, (bottle / MENU_FILE).read_text(), menu_preflight, runtime)
     # The server writes system.reg at shutdown.  Snapshot after it has stopped.
     before = config.read_text()
     values = config_values(before)
@@ -582,6 +719,7 @@ def install(runtime: Path, bottle: Path) -> None:
     ca_present = winereg_has(bottle, "CA", CROSS_SHA1)
     original_root_present = winereg_has(bottle, "Root", SELF_G4_SHA1)
     original_hashes = clone_engine(runtime, fix)
+    apply_dxmt(bottle, dxmt_dir)
     build_filter(bottle, fix)
     helper = fix / "gamescale-pin-probe.exe"
     shutil.copy2(PACKAGE / "probe/gamescale-pin-probe.exe", helper)
@@ -614,7 +752,7 @@ def install(runtime: Path, bottle: Path) -> None:
     stop_bottle_wine(runtime, bottle)
     write_atomic(config, proposed)
     try:
-        apply_menu_patch(bottle, manifest_path, manifest)
+        apply_menu_patch(bottle, manifest_path, manifest, runtime)
         if not ca_present:
             output = wine_call(runtime, bottle, helper, "--add-ca", str(fix / "digicert-g4-cross.der"))
             if CROSS_SHA1 not in output:
@@ -694,6 +832,15 @@ def uninstall(runtime: Path, bottle: Path) -> None:
     print(f"백업과 비활성화된 사본은 남겨 두었습니다: {archive}")
 
 
+def menu_launcher_status(bottle: Path, runtime: Path) -> str:
+    """Summarize launcher health for --check without failing the check."""
+    try:
+        menu_target_sections(bottle, (bottle / MENU_FILE).read_text(), runtime)
+    except (OSError, PatchError) as error:
+        return f"문제 있음\n{error}"
+    return "정상"
+
+
 def check(runtime: Path, bottle: Path) -> None:
     validate_package()
     values = config_values((bottle / "cxbottle.conf").read_text())
@@ -702,30 +849,41 @@ def check(runtime: Path, bottle: Path) -> None:
     print(f"CrossOver: {runtime.parent.parent.parent}")
     print(f"보틀: {bottle}")
     print(f"패치 설정: {status}")
+    print(f"DXMT: {describe_dxmt(bottle)}")
+    print(f"메뉴 실행기: {menu_launcher_status(bottle, runtime)}")
     print(f"공개 교차 서명 인증서: {CROSS_SHA1}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", help="CrossOver.app 경로")
-    parser.add_argument("--bottle-dir", help="대상 보틀 경로")
+    parser.add_argument("--config", help="경로 설정 JSON (기본값: 저장소의 config.json)")
+    parser.add_argument("--app", help="CrossOver.app 경로 (설정 파일 값보다 우선)")
+    parser.add_argument("--bottle-dir", help="대상 보틀 경로 (설정 파일 값보다 우선)")
+    parser.add_argument("--dxmt-dir", help="사용자 DXMT 빌드(install 폴더) 경로 (설정 파일 값보다 우선, 빈 문자열이면 기본 DXMT)")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--check", action="store_true", help="읽기 전용 사전 점검")
     operation.add_argument("--uninstall", action="store_true", help="패치가 추가한 항목 되돌리기")
     args = parser.parse_args()
-    bottle = find_bottle(args.bottle_dir, require_game=not args.uninstall)
+    config_path = Path(args.config).expanduser().resolve() if args.config else DEFAULT_CONFIG
+    if args.config and not config_path.is_file():
+        raise PatchError(f"설정 파일을 찾지 못했습니다: {config_path}")
+    settings = load_config(config_path)
+    app_path = args.app or settings.get("app")
+    bottle_path = args.bottle_dir or settings.get("bottle_dir")
+    dxmt_dir = args.dxmt_dir if args.dxmt_dir is not None else settings.get("dxmt_dir")
+    bottle = find_bottle(bottle_path, require_game=not args.uninstall)
     if args.uninstall:
         runtime = bottle / "overwatch-cert-fix/runtime"
         if not (runtime / "bin/wine").is_file() or not (runtime / "bin/wineserver").is_file():
             raise PatchError("패치 런타임이 없어 자동 제거할 수 없습니다")
     else:
-        runtime = find_app(args.app)
+        runtime = find_app(app_path)
     if args.check:
         check(runtime, bottle)
     elif args.uninstall:
         uninstall(runtime, bottle)
     else:
-        install(runtime, bottle)
+        install(runtime, bottle, dxmt_dir or None)
     return 0
 
 
